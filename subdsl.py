@@ -13,6 +13,7 @@ SYMBOLS = {
     "zip", "lambda", "__code__", "co_argcount", "_", "sum",
     "map", "continue", "while", "add", "abs", "list",
     "True", "False", "not in", "30", "42", "a", "x", "y", "z", "ix",
+    "break", "None", "issubset",
     #"is", "is not",
 }
 
@@ -22,7 +23,10 @@ for i in range(8):
 for i in range(32):
     SYMBOLS.add(f"LOCAL_{i}")
 
-source = Path("dsl.py").read_text(encoding="utf-8")
+# dsl.py est lu à côté de ce fichier, quel que soit le répertoire courant.
+DSL_PATH = Path(__file__).with_name("dsl.py")
+
+source = DSL_PATH.read_text(encoding="utf-8")
 module = ast.parse(source)
 
 for node in module.body:
@@ -148,12 +152,82 @@ class SymbolExtractor(ast.NodeVisitor):
         self.symbols.add(node.id)
 
     def visit_Constant(self, node):
-        if isinstance(node.value, bool):
+        if isinstance(node.value, bool) or node.value is None:
             self.symbols.add(str(node.value))
         elif isinstance(node.value, int):
             self.symbols.add(str(node.value))
         elif isinstance(node.value, float):
             self.symbols.add("float")
+
+    def visit_arg(self, node):
+        # Paramètres des lambdas (ceux de la fonction ne sont pas visités).
+        self.symbols.add(node.arg)
+
+    def visit_Assign(self, node):
+        self.symbols.add("=")
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node):
+        self.symbols.update({OPERATORS[type(node.op)], "="})
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node):
+        self.symbols.update({".", node.attr})
+        self.generic_visit(node)
+
+    def visit_keyword(self, node):
+        self.symbols.update({node.arg, "="})
+        self.generic_visit(node)
+
+    def visit_Lambda(self, node):
+        self.symbols.update({"lambda", ":"})
+
+        if len(node.args.args) > 1:
+            self.symbols.add(",")
+
+        self.generic_visit(node)
+
+    def visit_comprehension(self, node):
+        self.symbols.update({"for", "in"})
+
+        if node.ifs:
+            self.symbols.add("if")
+
+        self.generic_visit(node)
+
+    def visit_IfExp(self, node):
+        self.symbols.update({"if", "else"})
+        self.generic_visit(node)
+
+    def visit_Starred(self, node):
+        self.symbols.add("*")
+        self.generic_visit(node)
+
+    def visit_Slice(self, node):
+        self.symbols.add(":")
+        self.generic_visit(node)
+
+    def visit_Dict(self, node):
+        self.symbols.update({"{", "}", ":"})
+
+        if len(node.keys) > 1:
+            self.symbols.add(",")
+
+        self.generic_visit(node)
+
+    def visit_ListComp(self, node):
+        self.symbols.update({"[", "]"})
+        self.generic_visit(node)
+
+    def visit_SetComp(self, node):
+        self.symbols.update({"{", "}"})
+        self.generic_visit(node)
+
+    def visit_Continue(self, node):
+        self.symbols.add("continue")
+
+    def visit_Break(self, node):
+        self.symbols.add("break")
 
     def visit_BinOp(self, node):
         self.symbols.add(OPERATORS[type(node.op)])
@@ -199,18 +273,34 @@ class SymbolExtractor(ast.NodeVisitor):
 
     def visit_Call(self, node):
         self.symbols.update({"(", ")"})
+
+        if len(node.args) + len(node.keywords) > 1:
+            self.symbols.add(",")
+
         self.generic_visit(node)
 
     def visit_Tuple(self, node):
         self.symbols.update({"(", ")"})
+
+        if len(node.elts) > 1:
+            self.symbols.add(",")
+
         self.generic_visit(node)
 
     def visit_List(self, node):
         self.symbols.update({"[", "]"})
+
+        if len(node.elts) > 1:
+            self.symbols.add(",")
+
         self.generic_visit(node)
 
     def visit_Set(self, node):
         self.symbols.update({"{", "}"})
+
+        if len(node.elts) > 1:
+            self.symbols.add(",")
+
         self.generic_visit(node)
 
     def visit_Subscript(self, node):
@@ -218,7 +308,7 @@ class SymbolExtractor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def extract_functions(filepath):
+def extract_functions(filepath=DSL_PATH):
 
     source = Path(filepath).read_text(encoding="utf-8")
     module = ast.parse(source)
