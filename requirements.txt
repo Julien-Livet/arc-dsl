@@ -15,7 +15,8 @@ scipy
 sympy
 tabulate
 textdistance
-torch
+# torch 2.16 removed torch.jit.script, which torch-geometric 2.8.1 calls on import
+torch<2.16
 torch-geometric
 tqdm
 umap-learn
