@@ -17,6 +17,8 @@ the callees first, level by level (topological_levels), and use it for the
 
 The module does not depend on torch: SemanticGraph.encode gives plain lists
 of indices, ready for torch_geometric.
+
+Findings and proposed use in the model: docs/issue-9-semantic-description.md
 """
 
 import ast
