@@ -6,8 +6,8 @@ from .experience import Experience
 import importlib.util
 from itertools import chain
 import os
-from search.dsl_generator import get_next_symbols, GenerationState, get_current_goal, select_symbol
 from search.expressions import expression_to_str
+from search.token_generation import TokenGenerator
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -305,13 +305,32 @@ def arc_pairs_to_tensors(arc_pairs: list[tuple[Grid, Grid]]):
 
     return inputs, outputs, masks
 
-def validState(state) -> bool:
-    if (not state.finished):
+def validProgram(expression) -> bool:
+    if (expression is None):
         return False
 
-    s = expression_to_str(state.result)
+    s = expression_to_str(expression)
 
     return "(I, " in s or "(I)" in s or ", I)" in s or ", I," in s or ", I)" in s
+
+def sampleToken(logits, generator, vocab, temperature: float) -> int:
+    """
+    Tire le prochain token parmi ceux que la grammaire autorise.
+    """
+    mask = torch.zeros(
+        len(vocab.token2id),
+        dtype=torch.bool,
+        device=logits.device,
+    )
+
+    for token in generator.allowed():
+        mask[vocab.token2id[token]] = True
+
+    logits = logits / max(temperature, 1e-6)
+    logits = logits.masked_fill(~mask, float("-inf"))
+    probs = F.softmax(logits, dim=-1)
+
+    return torch.multinomial(probs, 1).item()
 
 @torch.no_grad()
 def generate_one(
@@ -325,90 +344,31 @@ def generate_one(
 ) -> str:
     model.eval()
 
-    BOS = vocab.token2id.get("<BOS>", 1)
-    EOS = vocab.token2id.get("<EOS>", 2)
-
-    ids = [BOS]
-    state = GenerationState(expected_type=Grid, max_depth=max_depth)
+    # Le décodeur reçoit tous les tokens, parenthèses et virgules comprises,
+    # comme à l'entraînement.
+    generator = TokenGenerator(
+        engine.registry,
+        max_depth=max_depth,
+        expected_type=Grid,
+        names=vocab.token2id,
+    )
+    ids = [vocab.token2id.get("<BOS>", 1)]
 
     for _ in range(128):
-        if (ids[-1] == EOS or state.finished):
+        if (generator.done):
             break
 
         tgt = torch.tensor([ids], dtype=torch.long, device=device)
         logits = model.decoder.decode_step(tgt, z_context)[0]
-        logits = logits / max(temperature, 1e-6)
+        tok_id = sampleToken(logits, generator, vocab, temperature)
 
-        mask = torch.zeros(len(vocab.token2id), dtype=torch.bool)
-        goal = get_current_goal(state)
-        depth = len(state.stack)
-        symbols = get_next_symbols(
-            expected_type=goal,
-            registry=engine.registry,
-            depth=depth,
-            max_depth=state.max_depth,
-        )
-        primitiveSymbols = {
-            symbol for symbol in symbols
-            if isinstance(symbol, str)
-        }
-        namedSymbols = {
-            symbol.name: symbol
-            for symbol in symbols
-            if getattr(symbol, "name", None)
-        }
-        valid = primitiveSymbols | set(namedSymbols.keys())
+        generator.push(vocab.id2token[tok_id])
+        ids.append(tok_id)
 
-        for name in valid:
-            if (name in vocab.token2id):
-                mask[vocab.token2id[name]] = True
-
-        if (not mask.any()):
-            eos_id = vocab.token2id.get("<EOS>", 2)
-            mask[eos_id] = True
-
-        mask = mask.to(device)
-
-        if (mask.any()):
-            logits = logits.masked_fill(~mask, float("-inf"))
-
-        probs  = F.softmax(logits, dim=-1)
-        tok_id = torch.multinomial(probs, 1).item()
-        tok    = vocab.id2token.get(tok_id, "<PAD>")
-
-        if (tok in ("<PAD>", "<BOS>")):
-            break
-
-        if (tok == "<EOS>" or state.finished):
-            break
-
-        if tok in namedSymbols:
-            selected_symbol = namedSymbols[tok]
-        elif tok in primitiveSymbols:
-            selected_symbol = tok
-        else:
-            raise AssertionError(
-                f"Symbole {tok} absent des candidats : {symbols}"
-            )
-
-        try:
-            state = select_symbol(
-                state,
-                selected_symbol,
-                engine.registry,
-            )
-
-            ids.append(tok_id)
-        except:
-            break
-
-        if (len(state.stack) > max_depth):
-            return None
-
-    if (not validState(state)):
+    if (not validProgram(generator.result)):
         return None
 
-    return state.result
+    return generator.result
 
 @torch.no_grad()
 def generate_one_cached(
@@ -422,19 +382,19 @@ def generate_one_cached(
 ) -> str:
     model.eval()
 
-    BOS = vocab.token2id.get("<BOS>", 1)
-    EOS = vocab.token2id.get("<EOS>", 2)
-
-    ids = [BOS]
-
-    state = GenerationState(expected_type=Grid, max_depth=max_depth)
+    generator = TokenGenerator(
+        engine.registry,
+        max_depth=max_depth,
+        expected_type=Grid,
+        names=vocab.token2id,
+    )
 
     # Cache du décodeur
     cache = None
 
     # Premier token = BOS
     token = torch.tensor(
-        [[BOS]],
+        [[vocab.token2id.get("<BOS>", 1)]],
         dtype=torch.long,
         device=device,
     )
@@ -443,13 +403,8 @@ def generate_one_cached(
     memory = model.decoder.context_proj(z_context).unsqueeze(1)
 
     for _ in range(128):
-
-        if ids[-1] == EOS or state.finished:
+        if (generator.done):
             break
-
-        # -----------------------------------------------------
-        # Décodage avec KV cache
-        # -----------------------------------------------------
 
         logits, cache = model.decoder.decode_step_cached(
             token,
@@ -457,109 +412,21 @@ def generate_one_cached(
             cache,
         )
 
-        logits = logits[0]
-        logits = logits / max(temperature, 1e-6)
+        tok_id = sampleToken(logits[0], generator, vocab, temperature)
 
-        # -----------------------------------------------------
-        # Masque des tokens autorisés
-        # -----------------------------------------------------
+        generator.push(vocab.id2token[tok_id])
 
-        mask = torch.zeros(
-            len(vocab.token2id),
-            dtype=torch.bool,
+        # Le prochain appel ne reçoit QUE le nouveau token
+        token = torch.tensor(
+            [[tok_id]],
+            dtype=torch.long,
             device=device,
         )
-        goal = get_current_goal(state)
-        depth = len(state.stack)
-        symbols = get_next_symbols(
-            expected_type=goal,
-            registry=engine.registry,
-            depth=depth,
-            max_depth=state.max_depth,
-        )
-        primitiveSymbols = {
-            symbol for symbol in symbols
-            if isinstance(symbol, str)
-        }
-        namedSymbols = {
-            symbol.name: symbol
-            for symbol in symbols
-            if getattr(symbol, "name", None)
-        }
-        valid = primitiveSymbols | set(namedSymbols.keys())
 
-        for name in valid:
-            if name in vocab.token2id:
-                mask[vocab.token2id[name]] = True
-
-        if not mask.any():
-            mask[EOS] = True
-
-        logits = logits.masked_fill(
-            ~mask,
-            float("-inf"),
-        )
-
-        # -----------------------------------------------------
-        # Sampling
-        # -----------------------------------------------------
-
-        probs = F.softmax(logits, dim=-1)
-
-        tok_id = torch.multinomial(
-            probs,
-            1,
-        ).item()
-
-        tok = vocab.id2token.get(
-            tok_id,
-            "<PAD>",
-        )
-
-        # -----------------------------------------------------
-        # Gestion token
-        # -----------------------------------------------------
-
-        if tok in ("<PAD>", "<BOS>"):
-            break
-
-        if tok == "<EOS>" or state.finished:
-            break
-
-        if tok in namedSymbols:
-            selected_symbol = namedSymbols[tok]
-        elif tok in primitiveSymbols:
-            selected_symbol = tok
-        else:
-            raise AssertionError(
-                f"Symbole {tok} absent des candidats : {symbols}"
-            )
-
-        try:
-            state = select_symbol(
-                state,
-                selected_symbol,
-                engine.registry,
-            )
-
-            ids.append(tok_id)
-
-            # Le prochain appel ne reçoit QUE le nouveau token
-            token = torch.tensor(
-                [[tok_id]],
-                dtype=torch.long,
-                device=device,
-            )
-        except:
-            break
-
-        if (len(state.stack) > max_depth):
-            return None
-
-    if not validState(state):
+    if (not validProgram(generator.result)):
         return None
 
-    return state.result
+    return generator.result
 
 def build_prog_graph(
     program: str,
