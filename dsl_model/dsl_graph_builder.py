@@ -17,13 +17,19 @@ class DSLGraphBuilder:
 
     def visit(self, node, parent_idx=None):
         if isinstance(node, ast.Call):
-            func_name = node.func.id
-            current_idx = self.add_node(func_name)
+            # f(...)(x) : la fonction appliquée est elle-même un appel.
+            # Le noeud "(" représente alors l'application, et la fonction
+            # est son premier enfant.
+            applied = not isinstance(node.func, ast.Name)
+            current_idx = self.add_node("(" if applied else node.func.id)
 
             if parent_idx is not None:
                 self.edges.append(
                     [parent_idx, current_idx]
                 )
+
+            if applied:
+                self.visit(node.func, current_idx)
 
             for arg in node.args:
                 self.visit(arg, current_idx)
